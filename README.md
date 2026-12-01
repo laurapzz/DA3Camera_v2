@@ -181,8 +181,46 @@ gh release create v1.0.0 \
 5. **Process Image**:
    - Tap **Process Image**. The app executes depth estimation, lane detection, ROI mask generation, 3D back-projection, and RANSAC plane fitting in parallel background threads.
 6. **Inspect & Export Results**:
-   - View the visual depth map preview directly on screen.
-   - All exported files (`*_bikelane_overlay.png`, `*_segmentation.png`, `*_metric_depth.tiff`, `*_classification.txt`) are saved automatically to your chosen output folder.
+   - View the visual depth map preview and results card directly on screen (showing lane class, GPS position, pitch/roll, heading source, distance reference point, and hazard list).
+   - All exported files (`*_bikelane_overlay.png`, `*_segmentation.png`, `*_metric_depth.tiff`, `*_classification.txt`, `*_sync.json`, `*_hazards.json`) are saved automatically to your chosen output folder.
+
+---
+
+## 🔬 Technical Implementation Details
+
+### 1. Sensor Fusion & Timing (`SensorFusion.kt`)
+- **Startup Permissions**: Camera and precise location permissions are requested at startup.
+- **Sensor Buffering**: The camera session maintains a sliding buffer of the last 5 GPS fixes and 5 IMU orientation samples.
+- **Pose Interpolation**: Camera pose (position and orientation) is interpolated to the exact photo exposure time using the camera's hardware timestamp. Between GPS updates, position is projected forward using the last known speed and direction.
+- **Heading Resolution Hierarchy**: Heading is determined from:
+  1. IMU compass.
+  2. GPS direction of travel.
+  3. EXIF compass direction.
+- **Gallery Photos**: Timestamp, GPS coordinates, and heading are automatically parsed from EXIF tags when present.
+
+### 2. Distance Measurement & Obstacle Analysis (`ObjectDetector.kt`)
+- **Reference Point Determination**: Distances are measured along the ground plane from the point directly below the phone. This point is computed by tracing IMU gravity down to the fitted road plane (falling back to perpendicular road intersection if IMU data is absent or deviates by > 20°).
+- **Self-Setup Filtering**: Obstacle detections closer than 1 meter to the reference point are automatically discarded as rider equipment (wheels, handlebars, or rider anatomy).
+- **Hazard Severity & Bounding Boxes**:
+  - Obstacles are classified into severity levels based on height thresholds (25 cm and 100 cm).
+  - Red bounding box labels display `height cm | distance m | severity`.
+  - Lat/lon coordinates are calculated by offsetting from the camera position by distance and bearing.
+
+### 3. Structured JSON Output Schemas (`PerceptionOutputs.kt`)
+- **`*_sync.json`**:
+  - `timestamp`: Capture timestamp.
+  - `lane_id` (0–4 corresponding to the classifier's 5 classes) + `lane_name`.
+  - `metrics`: Density metrics (null until person-class model is integrated).
+  - `pose`: Position and orientation at capture time.
+  - `distance_origin`: Description of the distance reference point.
+- **`*_hazards.json`**:
+  - Written only when hazards are detected.
+  - Contains obstacle arrays with `severity`, `height_cm`, `distance_m`, and computed `lat`/`lon`.
+
+### 4. Recent Bug Fixes & Architecture Improvements
+- **Padding Misalignment Fix**: Corrected portrait photo processing where padding added before the depth model caused black side stripes and distorted ground plane estimation.
+- **Robust Camera Intrinsics (`IntrinsicsUtils.kt`)**: Android reported lens intrinsics are now corrected for crop, zoom, aspect ratio, and output resolution (backed by 5 unit tests). Unchanged for full-sensor, full-resolution photos.
+- **16 KB Page-Size Compatibility**: Upgraded OpenCV from version 4.10.0 to 4.14.0 (both Maven dependency and `.so` binaries in `jniLibs`), resolving modern Android 15/16 16KB page-size alignment warnings.
 
 ---
 
