@@ -68,6 +68,26 @@ class MainActivity : AppCompatActivity() {
 
     private var outputFolderUri: Uri? = null
 
+    private lateinit var textOutputs: TextView
+
+    // GNSS/IMU pose at the current image's exposure time (camera) or from EXIF (gallery).
+    private var currentPose: FusedPose? = null
+
+    // Camera + high-accuracy location, requested once at startup.
+    private val requestStartupPermissionsLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { results ->
+            Log.d("DA3_PERMISSIONS", "Startup permission results: $results")
+            if (results[Manifest.permission.ACCESS_FINE_LOCATION] == false) {
+                Toast.makeText(
+                    this,
+                    "Without precise location, hazards will have no GNSS coordinates",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
     private val requestCameraPermissionLauncher =
         registerForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -273,6 +293,21 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_LONG
                 ).show()
             }
+        }
+    }
+
+    private fun saveJsonOutput(fileName: String, json: String) {
+        val folderUri = outputFolderUri ?: return
+        try {
+            val folder = DocumentFile.fromTreeUri(this, folderUri) ?: return
+            folder.findFile(fileName)?.delete()
+            val outputFile = folder.createFile("application/json", fileName) ?: return
+            contentResolver.openOutputStream(outputFile.uri)?.use { output ->
+                output.write(json.toByteArray(Charsets.UTF_8))
+            }
+            Log.d("DA3_OUTPUTS", "Saved $fileName")
+        } catch (e: Exception) {
+            Log.e("DA3_OUTPUTS", "Failed to save $fileName", e)
         }
     }
 
@@ -1327,11 +1362,20 @@ class MainActivity : AppCompatActivity() {
                                     fullResLaneResult.leftLane,
                                     fullResLaneResult.rightLane,
                                     504,
-                                    504
+                                    504,
+                                    padLeft = padLeft,
+                                    padTop = padTop,
+                                    contentWidth = 504 - padLeft - padRight,
+                                    contentHeight = 504 - padTop - padBottom
                                 )
                             } catch (e: Exception) {
                                 Log.e("UFLDV2", "Failed to generate bike lane ROI mask", e)
-                                ByteArray(504 * 504) { 255.toByte() }
+                                // Whole image, but never the letterbox padding.
+                                ByteArray(504 * 504) { i ->
+                                    val u = i % 504
+                                    val v = i / 504
+                                    if (u in padLeft until 504 - padRight && v in padTop until 504 - padBottom) 255.toByte() else 0
+                                }
                             }
 
                             // Stop 504x504 ROI mask at distance ~10m using metricDepthValues
@@ -1361,18 +1405,24 @@ class MainActivity : AppCompatActivity() {
                             Log.d("DA3_RANSAC", "Tilt: ${planeResult.tiltDeg}°, Roll: ${planeResult.rollDeg}°, Pitch: ${planeResult.pitchDeg}°")
 
                             // Object Detection Pipeline in 504x504 Model Space (Ground Plane Removed) & Scaled to Original Resolution
-                            val detectedObjects = ObjectDetector.detectObjects504(
+                            val detection = ObjectDetector.detectObjects504(
                                 metricDepthValues = metricDepthValues,
                                 modelIntrinsics = modelIntrinsics,
                                 plane = planeResult,
                                 roiMaskBytes = roiMaskBytes,
                                 originalWidth = originalWidth,
-                                originalHeight = originalHeight
+                                originalHeight = originalHeight,
+                                gravityDownCam = currentPose?.gravityDownCam,
+                                padLeft = padLeft,
+                                padTop = padTop,
+                                contentWidth = 504 - padLeft - padRight,
+                                contentHeight = 504 - padTop - padBottom
                             )
+                            val detectedObjects = detection.objects
 
                             Log.d("DA3_OBJECTS", "Detected ${detectedObjects.size} objects in bike lane ROI")
                             for ((idx, obj) in detectedObjects.withIndex()) {
-                                Log.d("DA3_OBJECTS", "Object $idx: distance=${obj.distanceMeters}m, height=${obj.heightMeters}m, pixels=${obj.pixelCount}")
+                                Log.d("DA3_OBJECTS", "Object $idx: distance=${obj.distanceMeters}m (nearest ${obj.nearestDistanceMeters}m, ground from base ${obj.groundDistanceMeters}m @ ${obj.groundBearingOffsetDeg}°), height=${obj.heightMeters}m, pixels=${obj.pixelCount}")
                             }
 
                             val objectsOverlayBitmap = ObjectDetector.drawObjectsOverlay(
@@ -1380,10 +1430,38 @@ class MainActivity : AppCompatActivity() {
                                 detectedObjects
                             )
 
+                            // Outputs: lane_id (sync) and obstacle hazards (async), using the pose at T_exp.
+                            val pose = currentPose
+                            val hazards = PerceptionOutputs.obstacleHazards(
+                                objects = detectedObjects,
+                                pose = pose
+                            )
+                            val syncJson = PerceptionOutputs.synchronousJson(
+                                laneId = predictedClassId,
+                                pose = pose,
+                                origin = detection.origin,
+                                captureUnixMillis = pose?.unixTimeMillis ?: System.currentTimeMillis()
+                            )
+                            val hazardsJson = PerceptionOutputs.hazardsJson(hazards)
+                            Log.d("DA3_OUTPUTS", "Sync: $syncJson")
+                            Log.d("DA3_OUTPUTS", "Hazards: $hazardsJson")
+                            val outputsSummary = PerceptionOutputs.summaryText(predictedClassId, pose, detection.origin, hazards)
+
                             runOnUiThread {
                                 imagePreview.setImageBitmap(objectsOverlayBitmap)
                                 imagePreview.contentDescription = "Detected objects in bike lane ROI with distance and height"
-                                textImageInfo.text = "Detected ${detectedObjects.size} objects in bike lane. Red boxes show objects with distance & height."
+                                textImageInfo.text = "Detected ${detectedObjects.size} objects in bike lane. Red boxes show height, distance and severity."
+                                textOutputs.text = outputsSummary
+                                textOutputs.visibility = View.VISIBLE
+                            }
+
+                            if (outputFolderUri != null) {
+                                val baseName = inputFileName.substringBeforeLast('.', inputFileName)
+                                saveJsonOutput("${baseName}_sync.json", syncJson.toString(2))
+                                // Hazards are asynchronous: write the file only when something was detected.
+                                if (hazards.isNotEmpty()) {
+                                    saveJsonOutput("${baseName}_hazards.json", hazardsJson.toString(2))
+                                }
                             }
 
                             if (outputFolderUri != null) {
@@ -1608,6 +1686,17 @@ class MainActivity : AppCompatActivity() {
                 )
 
                 loadImage(uri)
+
+                // Gallery images have no live sensors, so use the EXIF GPS and time if present.
+                currentPose = try {
+                    contentResolver.openInputStream(uri)?.use {
+                        PerceptionOutputs.poseFromExif(ExifInterface(it))
+                    }
+                } catch (e: Exception) {
+                    Log.w("DA3_FUSION", "Could not read EXIF pose", e)
+                    null
+                }
+                Log.d("DA3_FUSION", "Gallery image pose from EXIF: $currentPose")
             }
         }
 
@@ -1666,6 +1755,26 @@ class MainActivity : AppCompatActivity() {
                     "DA3_CAMERA_METADATA",
                     "Received sensor timestamp: $capturedSensorTimestamp"
                 )
+
+                // Pose interpolated to T_exp by CameraActivity.
+                currentPose = result.data?.let { d ->
+                    fun dbl(k: String) = if (d.hasExtra(k)) d.getDoubleExtra(k, 0.0) else null
+                    fun flt(k: String) = if (d.hasExtra(k)) d.getFloatExtra(k, 0f) else null
+                    FusedPose(
+                        tExpNanos = d.getLongExtra("pose_t_exp_ns", -1L),
+                        unixTimeMillis = d.getLongExtra("pose_unix_ms", System.currentTimeMillis()),
+                        lat = dbl("pose_lat"),
+                        lon = dbl("pose_lon"),
+                        gnssAccuracyM = flt("pose_gnss_acc"),
+                        gnssAgeMs = if (d.hasExtra("pose_gnss_age_ms")) d.getLongExtra("pose_gnss_age_ms", 0L) else null,
+                        pitchDeg = flt("pose_pitch"),
+                        rollDeg = flt("pose_roll"),
+                        yawDeg = flt("pose_yaw"),
+                        gravityDownCam = d.getFloatArrayExtra("pose_down_cam"),
+                        headingSource = d.getStringExtra("pose_heading_src")
+                    )
+                }
+                Log.d("DA3_FUSION", "Camera image pose at T_exp: $currentPose")
 
                 val cameraData = result.data
 
@@ -1846,71 +1955,47 @@ class MainActivity : AppCompatActivity() {
                                         "skew=${calibration[4]}"
                             )
 
-                            // Intrinsics reported for the original, unrotated image
-                            val originalFx = calibration[0]
-                            val originalFy = calibration[1]
-                            val originalCx = calibration[2]
-                            val originalCy = calibration[3]
-
-                            if (
-                                jpegWidthForCalibration > 0 &&
-                                jpegHeightForCalibration > 0 &&
-                                jpegOrientationForCalibration == ExifInterface.ORIENTATION_ROTATE_90
+                            // Camera2 reports intrinsics in sensor-array pixels. Convert them to the
+                            // saved photo: crop offset, scale to JPEG resolution, then EXIF rotation.
+                            // With a full-array, full-resolution JPEG the crop/scale steps change nothing.
+                            val calibArray = if (distortionMode == CameraCharacteristics.DISTORTION_CORRECTION_MODE_OFF ||
+                                distortionMode == -1
                             ) {
-
-                                val rotatedFx = originalFy
-                                val rotatedFy = originalFx
-                                val rotatedCx = (jpegHeightForCalibration - 1) - originalCy
-                                val rotatedCy = originalCx
-
-                                capturedCameraIntrinsics = CameraIntrinsics(
-                                    fx = rotatedFx,
-                                    fy = rotatedFy,
-                                    cx = rotatedCx,
-                                    cy = rotatedCy
-                                )
-
-                                findViewById<EditText>(R.id.inputFx).setText(rotatedFx.toString())
-                                findViewById<EditText>(R.id.inputFy).setText(rotatedFy.toString())
-                                findViewById<EditText>(R.id.inputCx).setText(rotatedCx.toString())
-                                findViewById<EditText>(R.id.inputCy).setText(rotatedCy.toString())
-
-                                Log.d(
-                                    "DA3_AUTO_INTRINSICS",
-                                    "Stored automatic camera intrinsics: " +
-                                            "fx=$rotatedFx, fy=$rotatedFy, " +
-                                            "cx=$rotatedCx, cy=$rotatedCy"
-                                )
-
-                                Log.d(
-                                    "DA3_ROTATED_INTRINSICS",
-                                    "Rotated intrinsics: " +
-                                            "fx=$rotatedFx, " +
-                                            "fy=$rotatedFy, " +
-                                            "cx=$rotatedCx, " +
-                                            "cy=$rotatedCy"
-                                )
-
+                                preCorrectionArray ?: activeArray
                             } else {
+                                activeArray ?: preCorrectionArray
+                            }
 
+                            if (calibArray != null && jpegWidthForCalibration > 0 && jpegHeightForCalibration > 0) {
+                                val conversion = IntrinsicsUtils.cameraToImageIntrinsics(
+                                    fx = calibration[0], fy = calibration[1],
+                                    cx = calibration[2], cy = calibration[3],
+                                    arrayWidth = calibArray.width(), arrayHeight = calibArray.height(),
+                                    cropLeft = cropLeft, cropTop = cropTop,
+                                    cropRight = cropRight, cropBottom = cropBottom,
+                                    zoomRatio = zoomRatio,
+                                    jpegWidth = jpegWidthForCalibration,
+                                    jpegHeight = jpegHeightForCalibration,
+                                    exifOrientation = jpegOrientationForCalibration
+                                )
+                                capturedCameraIntrinsics = conversion.intrinsics
+                                Log.d("DA3_AUTO_INTRINSICS", "Converted camera intrinsics: ${conversion.description}")
+                            } else {
                                 capturedCameraIntrinsics = CameraIntrinsics(
-                                    fx = originalFx,
-                                    fy = originalFy,
-                                    cx = originalCx,
-                                    cy = originalCy
+                                    fx = calibration[0], fy = calibration[1],
+                                    cx = calibration[2], cy = calibration[3]
                                 )
-
-                                findViewById<EditText>(R.id.inputFx).setText(originalFx.toString())
-                                findViewById<EditText>(R.id.inputFy).setText(originalFy.toString())
-                                findViewById<EditText>(R.id.inputCx).setText(originalCx.toString())
-                                findViewById<EditText>(R.id.inputCy).setText(originalCy.toString())
-
-                                Log.d(
+                                Log.w(
                                     "DA3_AUTO_INTRINSICS",
-                                    "Stored automatic camera intrinsics (unrotated): " +
-                                            "fx=$originalFx, fy=$originalFy, " +
-                                            "cx=$originalCx, cy=$originalCy"
+                                    "Missing sensor array or JPEG size; using raw camera intrinsics unconverted"
                                 )
+                            }
+
+                            capturedCameraIntrinsics?.let { k ->
+                                findViewById<EditText>(R.id.inputFx).setText(k.fx.toString())
+                                findViewById<EditText>(R.id.inputFy).setText(k.fy.toString())
+                                findViewById<EditText>(R.id.inputCx).setText(k.cx.toString())
+                                findViewById<EditText>(R.id.inputCy).setText(k.cy.toString())
                             }
 
                         } else {
@@ -2013,6 +2098,7 @@ class MainActivity : AppCompatActivity() {
                             depthPreview.setImageDrawable(null)
                             depthPreview.visibility = View.GONE
                             textDepthTitle.visibility = View.GONE
+            textOutputs.visibility = View.GONE
 
                             // Update the image information.
                             textImageInfo.text =
@@ -2367,6 +2453,18 @@ class MainActivity : AppCompatActivity() {
         depthPreview = findViewById(R.id.depthPreview)
         textDepthTitle = findViewById(R.id.textDepthTitle)
         textOutputFolder = findViewById(R.id.textOutputFolder)
+        textOutputs = findViewById(R.id.textOutputs)
+
+        val missingPermissions = arrayOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ).filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missingPermissions.isNotEmpty()) {
+            requestStartupPermissionsLauncher.launch(missingPermissions.toTypedArray())
+        }
 
         val savedFolderUri =
             getSharedPreferences("DA3CameraPrefs", MODE_PRIVATE)
@@ -2639,6 +2737,7 @@ class MainActivity : AppCompatActivity() {
             depthPreview.setImageDrawable(null)
             depthPreview.visibility = View.GONE
             textDepthTitle.visibility = View.GONE
+            textOutputs.visibility = View.GONE
 
             textImageInfo.text =
                 "Image size: ${bitmap.width} × ${bitmap.height}"

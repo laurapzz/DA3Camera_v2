@@ -59,6 +59,20 @@
             android:layout_marginTop="12dp"
             android:textSize="14sp"/>
 
+        <!-- Perception outputs: lane, pose at capture, hazards -->
+
+        <TextView
+            android:id="@+id/textOutputs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:padding="12dp"
+            android:background="#1F808080"
+            android:fontFamily="monospace"
+            android:textSize="13sp"
+            android:textIsSelectable="true"
+            android:visibility="gone"/>
+
         <!-- Predicted depth map section -->
 
         <TextView

@@ -42,7 +42,7 @@ object RansacUtils {
         width: Int,
         height: Int,
         intrinsics: CameraIntrinsics,
-        maxIters: Int = 1000,
+        maxIters: Int = 400,
         distThresh: Float = 0.05f // provar d'incrementar per contrarrestar imperfeccions a l'asfalt o error d'escala a depth
     ): PlaneResult {
         val points = ArrayList<Point3D>()

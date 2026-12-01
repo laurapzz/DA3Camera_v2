@@ -22,6 +22,8 @@ import android.hardware.camera2.CameraManager
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import android.hardware.camera2.CaptureResult
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
 import androidx.exifinterface.media.ExifInterface
 import androidx.camera.core.ImageProxy
@@ -69,8 +71,23 @@ class CameraActivity : AppCompatActivity() {
         }
     }
 
+    // Ring buffer of the last GNSS fixes and IMU samples, used to find the pose at T_exp.
+    private lateinit var fusionBuffer: SensorFusionBuffer
+
+    override fun onResume() {
+        super.onResume()
+        fusionBuffer.start()
+    }
+
+    override fun onPause() {
+        fusionBuffer.stop()
+        super.onPause()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        fusionBuffer = SensorFusionBuffer(this)
 
         setContentView(R.layout.activity_camera)
 
@@ -132,6 +149,19 @@ class CameraActivity : AppCompatActivity() {
                         "DA3_CAPTURE_MATCH",
                         "Captured using Camera2 camera ID: $selectedCameraId"
                     )
+
+                    // Interpolate GNSS/IMU to the exposure time now, while the
+                    // buffer still holds the samples around T_exp.
+                    val tExpRealtime = GeoUtils.cameraTimestampToElapsedRealtime(
+                        this@CameraActivity, selectedCameraId, imageTimestamp
+                    )
+                    val rawPose = fusionBuffer.poseAt(tExpRealtime)
+                    val capturePose = rawPose.copy(
+                        gravityDownCam = rawPose.downDevice?.let {
+                            GeoUtils.deviceToCameraFrame(it, imageCapture.targetRotation)
+                        }
+                    )
+                    Log.d("DA3_FUSION", "Pose at T_exp: $capturePose")
 
                     // Check that CameraX returned JPEG data.
                     if (imageProxy.format != android.graphics.ImageFormat.JPEG) {
@@ -225,6 +255,18 @@ class CameraActivity : AppCompatActivity() {
 
                             putExtra("captured_sensor_timestamp", imageTimestamp)
 
+                            putExtra("pose_t_exp_ns", capturePose.tExpNanos)
+                            putExtra("pose_unix_ms", capturePose.unixTimeMillis)
+                            capturePose.lat?.let { putExtra("pose_lat", it) }
+                            capturePose.lon?.let { putExtra("pose_lon", it) }
+                            capturePose.gnssAccuracyM?.let { putExtra("pose_gnss_acc", it) }
+                            capturePose.gnssAgeMs?.let { putExtra("pose_gnss_age_ms", it) }
+                            capturePose.pitchDeg?.let { putExtra("pose_pitch", it) }
+                            capturePose.rollDeg?.let { putExtra("pose_roll", it) }
+                            capturePose.yawDeg?.let { putExtra("pose_yaw", it) }
+                            capturePose.headingSource?.let { putExtra("pose_heading_src", it) }
+                            capturePose.gravityDownCam?.let { putExtra("pose_down_cam", it) }
+
                             capturedCropRegion?.let { crop ->
                                 putExtra("captured_crop_left", crop.left)
                                 putExtra("captured_crop_top", crop.top)
@@ -284,6 +326,23 @@ class CameraActivity : AppCompatActivity() {
         )
     }
 
+    // Force both optical (OIS) and electronic (EIS) stabilization off so the
+    // image stays geometrically aligned with the sensor/IMU frame and the
+    // calibrated intrinsics remain valid (no lens shift, no stabilization crop).
+    // OFF is guaranteed to be supported for both controls by the Camera2 spec.
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun disableStabilization(extender: Camera2Interop.Extender<*>) {
+        extender.setCaptureRequestOption(
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+        )
+        extender.setCaptureRequestOption(
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        )
+    }
+
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     private fun startCamera() {
 
         val cameraProviderFuture =
@@ -299,6 +358,9 @@ class CameraActivity : AppCompatActivity() {
 
                 // Observe Camera2 capture results.
                 val camera2Interop = Camera2Interop.Extender(previewBuilder)
+
+                // Disable OIS and EIS on the preview stream.
+                disableStabilization(camera2Interop)
 
                 camera2Interop.setSessionCaptureCallback(
                     object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
@@ -358,6 +420,9 @@ class CameraActivity : AppCompatActivity() {
 
                 // Attach a Camera2 callback to the ImageCapture use case.
                 val imageCaptureInterop = Camera2Interop.Extender(imageCaptureBuilder)
+
+                // Disable OIS and EIS on still captures.
+                disableStabilization(imageCaptureInterop)
 
                 imageCaptureInterop.setSessionCaptureCallback(
                     object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
@@ -430,6 +495,21 @@ class CameraActivity : AppCompatActivity() {
                                             )
                                         }
                                     }
+
+                                    // Verify that stabilization was actually off for this frame.
+                                    val oisMode = result.get(
+                                        CaptureResult.LENS_OPTICAL_STABILIZATION_MODE
+                                    )
+                                    val eisMode = result.get(
+                                        CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE
+                                    )
+
+                                    Log.d(
+                                        "DA3_STABILIZATION",
+                                        "Still capture stabilization: " +
+                                                "OIS=${if (oisMode == CaptureResult.LENS_OPTICAL_STABILIZATION_MODE_OFF) "OFF" else "ON($oisMode)"}, " +
+                                                "EIS=${if (eisMode == CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE_OFF) "OFF" else "ON($eisMode)"}"
+                                    )
 
                                     // Store the complete Camera2 result for later matching.
                                     stillCaptureResults[sensorTimestamp] = result

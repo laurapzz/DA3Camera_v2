@@ -68,7 +68,7 @@ android {
 
 dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.31.1")
-    implementation("org.opencv:opencv:4.10.0")
+    implementation("org.opencv:opencv:4.14.0")
     implementation("org.pytorch:executorch-android:1.5.1")
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.appcompat)

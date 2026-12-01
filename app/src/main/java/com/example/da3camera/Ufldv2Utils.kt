@@ -82,7 +82,7 @@ object Ufldv2Utils {
 
             val roiResult = RoiMaskGenerator.generateLaneRoi(argbBitmap, leftPts, rightPts)
             val maskBytes = if (roiResult != null) {
-                bitmapToByteArray(roiResult.binaryMask, targetWidth, targetHeight)
+                bitmapToByteArray(roiResult.binaryMask, targetWidth, targetHeight, 0, 0, targetWidth, targetHeight)
             } else {
                 ByteArray(targetWidth * targetHeight)
             }
@@ -124,39 +124,64 @@ object Ufldv2Utils {
         return generateLaneResult(bitmap, targetWidth, targetHeight).maskBytes
     }
 
+    /**
+     * Builds the bike-lane ROI mask on a [targetWidth] x [targetHeight] canvas. When the canvas is
+     * the letterboxed DA3 input, pass the padding and the content size so the mask lines up with
+     * the depth map. Padding stays 0 (outside the ROI).
+     */
     fun generateRoiMaskFromLanes(
         bitmap: Bitmap,
         leftPts: List<PointF>,
         rightPts: List<PointF>,
         targetWidth: Int,
-        targetHeight: Int
+        targetHeight: Int,
+        padLeft: Int = 0,
+        padTop: Int = 0,
+        contentWidth: Int = targetWidth,
+        contentHeight: Int = targetHeight
     ): ByteArray {
         if (leftPts.isEmpty() || rightPts.isEmpty()) {
             return ByteArray(targetWidth * targetHeight)
         }
         val roiResult = RoiMaskGenerator.generateLaneRoi(bitmap, leftPts, rightPts)
         return if (roiResult != null) {
-            bitmapToByteArray(roiResult.binaryMask, targetWidth, targetHeight)
+            bitmapToByteArray(
+                roiResult.binaryMask, targetWidth, targetHeight,
+                padLeft, padTop, contentWidth, contentHeight
+            )
         } else {
             ByteArray(targetWidth * targetHeight)
         }
     }
 
-    private fun bitmapToByteArray(maskBitmap: Bitmap, targetWidth: Int, targetHeight: Int): ByteArray {
-        val scaled = if (maskBitmap.width != targetWidth || maskBitmap.height != targetHeight) {
-            Bitmap.createScaledBitmap(maskBitmap, targetWidth, targetHeight, false)
+    private fun bitmapToByteArray(
+        maskBitmap: Bitmap,
+        targetWidth: Int,
+        targetHeight: Int,
+        padLeft: Int,
+        padTop: Int,
+        contentWidth: Int,
+        contentHeight: Int
+    ): ByteArray {
+        val scaled = if (maskBitmap.width != contentWidth || maskBitmap.height != contentHeight) {
+            Bitmap.createScaledBitmap(maskBitmap, contentWidth, contentHeight, false)
         } else {
             maskBitmap
         }
 
         val bytes = ByteArray(targetWidth * targetHeight)
-        val pixels = IntArray(targetWidth * targetHeight)
-        scaled.getPixels(pixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+        val pixels = IntArray(contentWidth * contentHeight)
+        scaled.getPixels(pixels, 0, contentWidth, 0, 0, contentWidth, contentHeight)
 
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            val r = (p shr 16) and 0xFF
-            bytes[i] = if (r > 128) 0xFF.toByte() else 0
+        for (y in 0 until contentHeight) {
+            val ty = y + padTop
+            if (ty !in 0 until targetHeight) continue
+            for (x in 0 until contentWidth) {
+                val tx = x + padLeft
+                if (tx !in 0 until targetWidth) continue
+                val r = (pixels[y * contentWidth + x] shr 16) and 0xFF
+                bytes[ty * targetWidth + tx] = if (r > 128) 0xFF.toByte() else 0
+            }
         }
 
         if (scaled !== maskBitmap) {
