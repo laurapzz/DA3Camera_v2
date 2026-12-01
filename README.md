@@ -36,6 +36,8 @@ The app combines PyTorch **ExecuTorch** for monocular depth estimation (**Depth 
   - ⬛ **Binary Mask PNG** (`*_segmentation.png`): Monochrome binary mask of the detected bike lane region.
   - 📐 **Metric Depth TIFF** (`*_metric_depth.tiff`): 32-bit floating-point single-channel TIFF depth map containing metric depth values in meters.
   - 📝 **Classification & Metadata TXT** (`*_classification.txt`): Text summary containing processing durations, camera intrinsics, depth statistics, RANSAC plane parameters, camera tilt angles, and lane bottom anchor coordinates.
+  - 📋 **Synchronous JSON Schema** (`*_sync.json`): Structured JSON containing frame metadata, camera pose, IMU plane angles, and density metrics.
+  - ⚠️ **Hazards JSON Schema** (`*_hazards.json`): Structured JSON array containing detected obstacles/hazards with 3D spatial coordinates (`lat`, `lon`, `height_cm`, distance, bounding box).
 
 ---
 
