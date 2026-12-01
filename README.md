@@ -205,7 +205,11 @@ DA3Camera_v2/
 │           │   ├── LaneDetector.kt     # ONNX Runtime UFLDv2 inference runner
 │           │   ├── Ufldv2Utils.kt      # Lane detection pipeline & C++ JNI bridge
 │           │   ├── RoiMaskGenerator.kt # Kotlin polygon mask and overlay renderer
-│           │   └── RansacUtils.kt      # 3D back-projection & RANSAC ground plane fitting
+│           │   ├── RansacUtils.kt      # 3D back-projection & RANSAC ground plane fitting
+│           │   ├── ObjectDetector.kt   # 3D obstacle detection & distance/height analysis
+│           │   ├── IntrinsicsUtils.kt  # Camera intrinsics parsing & TXT/EXIF utilities
+│           │   ├── SensorFusion.kt     # Sensor & spatial orientation fusion helpers
+│           │   └── PerceptionOutputs.kt# Data classes for pipeline results & bounding boxes
 │           └── res/                    # UI layouts and XML resources
 ├── build.gradle.kts                # Project root build file
 ├── settings.gradle.kts             # Subproject settings
